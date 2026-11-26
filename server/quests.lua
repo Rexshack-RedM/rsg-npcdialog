@@ -2,9 +2,12 @@
 Quests = { List = {} } -- id -> { def, source = 'config'|'db'|'export', owner }
 
 local RSGCore = exports['rsg-core']:GetCoreObject()
-local killed = {}      -- entity -> time : a body only ever counts once
+local killed = {}      -- entity -> true : a body only ever counts once
 local lastKill = {}    -- src -> game timer
+local lastRequest = {} -- src -> game timer : journal data requests
 local blocked = {}     -- cid .. quest -> true : auto-complete already told the player it is stuck
+local completing = {}  -- cid .. quest -> true : a payout is running
+local depth = setmetatable({}, { __mode = 'k' }) -- coroutine -> nested quest requirement checks
 
 local function notify(src, desc, ntype)
     TriggerClientEvent('RSGCore:Client:Notify', src, {
@@ -94,6 +97,31 @@ local function activeCount(states)
     return n
 end
 
+-- is this quest one of the pool's picks for the current day / week?
+local function picked(id, q)
+    local period = World.Period(q.reset, os.time())
+    local function rank(questId) return World.Hash(('%s|%d|%s'):format(q.pool, period, questId)) end
+    local mine, ahead = rank(id), 0
+    for otherId in pairs(Quests.List) do
+        local other = otherId ~= id and def(otherId)
+        if other and other.pool == q.pool and other.reset == q.reset then
+            local theirs = rank(otherId)
+            if theirs < mine or (theirs == mine and otherId < id) then ahead = ahead + 1 end
+        end
+    end
+    return ahead < (Config.Quests.Pools[q.pool] or 1)
+end
+
+-- unix time a finished repeatable quest can be taken again
+local function availableAt(q, state)
+    local done = state.completedAt or 0
+    if q.reset then
+        if World.Period(q.reset, done) < World.Period(q.reset, os.time()) then return 0 end
+        return World.NextReset(q.reset, os.time())
+    end
+    return done + q.cooldown
+end
+
 ---@return string|nil 'available' | 'active' | 'ready' | 'completed' | 'cooldown' | 'locked'  (nil = unknown quest or not loaded)
 function Quests.State(src, Player, progress, id)
     local q = def(id)
@@ -104,18 +132,22 @@ function Quests.State(src, Player, progress, id)
     if s and s.active then return isReady(src, q, s) and 'ready' or 'active' end
     if s and (s.times or 0) > 0 then
         if not q.repeatable then return 'completed' end
-        if os.time() < (s.completedAt or 0) + q.cooldown then return 'cooldown' end
+        if os.time() < availableAt(q, s) then return 'cooldown' end
     end
+    if q.pool and not picked(id, q) then return 'locked' end
     -- quest requirements are not allowed to depend on themselves
     if q.requires then
         for _, r in ipairs(q.requires.quests or {}) do
             if r.id == id then return 'locked' end
         end
-        if Quests.depth and Quests.depth > 5 then return 'locked' end
-        Quests.depth = (Quests.depth or 0) + 1
-        local called, ok = pcall(Engine.Meets, src, Player, progress, q.requires)
-        Quests.depth = Quests.depth - 1
-        if not called or not ok then return 'locked' end
+        -- counted per thread: a custom condition may yield while other players are being checked
+        local thread = coroutine.running()
+        local level = depth[thread] or 0
+        if level > 5 then return 'locked' end
+        depth[thread] = level + 1
+        local ok = Engine.Meets(src, Player, progress, q.requires)
+        depth[thread] = level > 0 and level or nil
+        if not ok then return 'locked' end
     end
     return 'available'
 end
@@ -130,6 +162,25 @@ end
 -------------------------------------------------
 -- client mirror (journal, tracker, blips, kill watch)
 -------------------------------------------------
+-- where a GPS route for this quest should lead, or nil when there is no one place
+local function routeTarget(src, id, q, state, ready)
+    if ready and not q.autoComplete then
+        local npc = TurnInNPC(id)
+        return npc and NPCPosition(npc)
+    end
+    for i, o in ipairs(q.objectives) do
+        if isOpen(src, q, state, i) and countOf(src, state, o) < o.count then
+            -- hidden visit places (blip = false) are never given away
+            if o.type == 'visit' and o.blip then return o.coords end
+            if o.type == 'talk' then
+                local position = NPCPosition(o.npc)
+                if position then return position end
+            end
+        end
+    end
+    return nil
+end
+
 function Quests.View(src)
     local Player, cid = getPlayer(src)
     if not Player then return nil end
@@ -149,9 +200,11 @@ function Quests.View(src)
                     models = (open and o.type == 'kill' and n < o.count) and o.models or nil,
                 }
             end
+            local ready = isReady(src, q, s)
             out.active[#out.active + 1] = {
-                id = id, name = q.name, description = q.description, started = s.started or 0,
-                ready = isReady(src, q, s), autoComplete = q.autoComplete, objectives = objectives,
+                id = id, name = q.name, description = q.description, started = s.started or 0, reset = q.reset,
+                ready = ready, autoComplete = q.autoComplete, objectives = objectives,
+                target = routeTarget(src, id, q, s, ready),
             }
         end
         if q and (s.times or 0) > 0 then
@@ -174,6 +227,7 @@ function Quests.Sync(src, force)
     if not force and lastSent[src] == encoded then return end
     lastSent[src] = encoded
     TriggerClientEvent('rsg-npcdialog:client:quests', src, view)
+    QueueMarkers(src)
 end
 
 local syncQueued = false
@@ -194,8 +248,7 @@ function Quests.CanStart(src, Player, progress, id)
     local state = Quests.State(src, Player, progress, id)
     if state == 'cooldown' then
         local s = DB.QuestStates(Player.PlayerData.citizenid)[id]
-        local left = (s.completedAt or 0) + def(id).cooldown - os.time()
-        return false, locale('req_cooldown', math.max(1, math.ceil(left / 60)))
+        return false, World.WaitText(availableAt(def(id), s) - os.time())
     end
     if state ~= 'available' then return false, locale('req_unavailable') end
     if activeCount(DB.QuestStates(Player.PlayerData.citizenid)) >= Config.Quests.MaxActive then
@@ -241,7 +294,7 @@ function Quests.Abandon(src, id)
 end
 
 -- the deliver items of a quest as a transaction cost
-function Quests.DeliveryCost(q)
+local function deliveryCost(q)
     local items = {}
     for _, o in ipairs(q.objectives) do
         if o.type == 'deliver' then items[#items + 1] = { name = o.item, amount = o.count } end
@@ -258,7 +311,7 @@ end
 
 ---Hands in a ready quest, optionally together with a reply's own cost and reward, as one transaction.
 ---@return boolean ok, string|nil reason
-function Quests.Complete(src, id, extraCost, extraReward)
+local function complete(src, id, extraCost, extraReward)
     local Player, cid = getPlayer(src)
     if not Player then return false end
     local q = def(id)
@@ -269,7 +322,7 @@ function Quests.Complete(src, id, extraCost, extraReward)
     extraCost, extraReward = extraCost or {}, extraReward or {}
     local questReward = q.reward or {}
     local ok, why = Engine.Transact(src, Player,
-        { money = extraCost.money, items = join(extraCost.items, Quests.DeliveryCost(q)) },
+        { money = extraCost.money, items = join(extraCost.items, deliveryCost(q)) },
         { money = join(questReward.money, extraReward.money), items = join(questReward.items, extraReward.items) },
         'rsg-npcdialog:quest-' .. id)
     if not ok then return false, why end
@@ -281,6 +334,23 @@ function Quests.Complete(src, id, extraCost, extraReward)
     TriggerEvent('rsg-npcdialog:server:questCompleted', src, id)
     Quests.Sync(src)
     return true
+end
+
+---@return boolean ok, string|nil reason
+function Quests.Complete(src, id, extraCost, extraReward)
+    local _, cid = getPlayer(src)
+    if not cid or type(id) ~= 'string' then return false end
+    -- paying out fires money and item events: a handler must not be able to hand the same quest in again
+    local lock = cid .. id
+    if completing[lock] then return false, locale('quest_not_ready') end
+    completing[lock] = true
+    local called, ok, why = pcall(complete, src, id, extraCost, extraReward)
+    completing[lock] = nil
+    if not called then
+        print('^1[rsg-npcdialog] quest completion failed: ' .. tostring(ok) .. '^7')
+        return false, locale('sv_failed')
+    end
+    return ok, why
 end
 
 local function tryAutoComplete(src, cid, id)
@@ -367,6 +437,11 @@ local function tick(src)
     if not Player then return end
     local states = DB.QuestStates(cid)
     if not states then return end
+    local busy = false
+    for _, s in pairs(states) do
+        if s.active then busy = true break end
+    end
+    if not busy then return end -- nothing to check for this player
     local ped = GetPlayerPed(src)
     local meta = Player.PlayerData.metadata or {}
     if ped ~= 0 and not meta.isdead then
@@ -391,9 +466,9 @@ CreateThread(function()
             local ok, err = pcall(tick, tonumber(id))
             if not ok then print('^1[rsg-npcdialog] quest tick: ' .. tostring(err) .. '^7') end
         end
-        local old = os.time() - 1800
-        for ent, at in pairs(killed) do
-            if at < old and not DoesEntityExist(ent) then killed[ent] = nil end
+        -- entity handles are reused, so forget a body as soon as it is gone
+        for ent in pairs(killed) do
+            if not DoesEntityExist(ent) then killed[ent] = nil end
         end
     end
 end)
@@ -417,21 +492,33 @@ RegisterNetEvent('rsg-npcdialog:server:questKill', function(netId)
     -- when the server knows who killed it, it has to be this player
     if Config.Quests.CheckKiller then
         local killer = GetPedSourceOfDeath(ent)
-        if killer and killer ~= 0 and killer ~= ped then return end
+        if killer and killer ~= 0 and killer ~= ped then
+            -- a trampling kill names the horse: accept a non-player ped that is right where the player is
+            local isMount = DoesEntityExist(killer) and GetEntityType(killer) == 1 and not IsPedAPlayer(killer)
+                and #(GetEntityCoords(killer) - GetEntityCoords(ped)) <= 2.0
+            if not isMount then return end
+        end
     end
 
     local model = GetEntityModel(ent) & 0xFFFFFFFF
+    killed[ent] = true -- claimed before counting, so no one else can count it meanwhile
     local counted = advance(src, function(o)
         if o.type ~= 'kill' then return end
         for _, m in ipairs(o.models) do
             if (joaat(m) & 0xFFFFFFFF) == model then return 1 end
         end
     end, true) -- one body counts for one objective
-    if counted then killed[ent] = os.time() end
+    if not counted then killed[ent] = nil end
 end)
 
 RSGCore.Functions.CreateCallback('rsg-npcdialog:server:getQuests', function(source, cb)
-    cb(Quests.View(source))
+    local src = source
+    -- building the view and the markers is not free: stop it being spammed
+    local now = GetGameTimer()
+    if lastRequest[src] and now - lastRequest[src] < 500 then return cb(nil) end
+    lastRequest[src] = now
+    cb(Quests.View(src))
+    QueueMarkers(src, true) -- forced: a client that just loaded has none yet
 end)
 
 RSGCore.Functions.CreateCallback('rsg-npcdialog:server:abandonQuest', function(source, cb, id)
@@ -463,8 +550,20 @@ exports('GetQuestState', function(src, id)
     return Quests.State(src, Player, progress, id)
 end)
 
+function Quests.Forget(src)
+    lastSent[src] = nil
+end
+
 AddEventHandler('playerDropped', function()
-    lastKill[source], lastSent[source] = nil, nil
+    lastKill[source], lastSent[source], lastRequest[source] = nil, nil, nil
+end)
+
+AddEventHandler('RSGCore:Server:PlayerDropped', function(Player)
+    local cid = Player and Player.PlayerData and Player.PlayerData.citizenid
+    if not cid then return end
+    for k in pairs(blocked) do
+        if k:sub(1, #cid) == cid then blocked[k] = nil end
+    end
 end)
 
 AddEventHandler('onResourceStop', function(res)

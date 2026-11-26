@@ -46,10 +46,7 @@ local function inRange(v, rule)
     return v ~= nil and (rule.min == nil or v >= rule.min) and (rule.max == nil or v <= rule.max)
 end
 
----Fails closed: a missing resource, condition or progress table means "not met".
----@return boolean ok, string|nil reason
-function Engine.Meets(src, Player, progress, r, npcId)
-    if not r then return true end
+local function meets(src, Player, progress, r, npcId)
     local data = Player.PlayerData
 
     for _, kind in ipairs({ 'job', 'gang' }) do
@@ -85,6 +82,20 @@ function Engine.Meets(src, Player, progress, r, npcId)
         if progress.flag[f] then return false, locale('req_unavailable') end
     end
 
+    if r.time then
+        local hour = World.Hour()
+        if not hour or not World.InHours(hour, r.time.from, r.time.to) then
+            return false, locale('req_time', ('%02d:00'):format(r.time.from), ('%02d:00'):format(r.time.to))
+        end
+    end
+    if r.weather then
+        local now, pass = World.Weather(), false
+        for _, w in ipairs(r.weather) do
+            if w == now then pass = true break end
+        end
+        if not pass then return false, locale('req_weather') end
+    end
+
     local ok, why = hasMoney(Player, r.money)
     if not ok then return false, why end
     ok, why = hasItems(src, r.items)
@@ -112,6 +123,39 @@ function Engine.Meets(src, Player, progress, r, npcId)
         local called, pass, reason = pcall(fn.cb, src, c.arg, npcId)
         if not called or pass ~= true then
             return false, (called and type(reason) == 'string') and reason or locale('req_unavailable')
+        end
+    end
+    return true
+end
+
+---Fails closed: a missing resource, condition, progress table or an erroring export means "not met".
+---@return boolean ok, string|nil reason
+function Engine.Meets(src, Player, progress, r, npcId)
+    if not r then return true end
+    local called, ok, why = pcall(meets, src, Player, progress, r, npcId)
+    if not called then
+        print('^1[rsg-npcdialog] requirement check failed: ' .. tostring(ok) .. '^7')
+        return false, locale('req_unavailable')
+    end
+    return ok, why
+end
+
+-- with money items on, cash is carried in the inventory: rsg-core cannot report a failed delivery,
+-- so check there is room before paying
+local MONEY_ITEMS = { cash = { 'dollar', 'cent' }, bloodmoney = { 'blood_dollar', 'blood_cent' } }
+
+local function canCarryMoney(src, entries)
+    local money, gold = RSGCore.Config.Money, RSGCore.Config.Gold
+    for mtype, amount in pairs(totals(entries, 'type')) do
+        local names = money and money.EnableMoneyItems and MONEY_ITEMS[mtype]
+        if mtype == 'gold' and gold and gold.EnableGoldItems then
+            if not exports['rsg-inventory']:CanAddItem(src, money.GoldItem, amount) then return false end
+        elseif names then
+            local cents = math.floor(amount * 100 + 0.5)
+            local parts = { cents // 100, cents % 100 }
+            for i, name in ipairs(names) do
+                if parts[i] > 0 and not exports['rsg-inventory']:CanAddItem(src, name, parts[i]) then return false end
+            end
         end
     end
     return true
@@ -161,22 +205,34 @@ function Engine.Transact(src, Player, cost, reward, reason)
         end
         undo[#undo + 1] = function() exports['rsg-inventory']:RemoveItem(src, it.name, it.amount, nil, reason .. '-refund') end
     end
+    if not canCarryMoney(src, reward.money) then return rollback(locale('sv_inventory_full')) end
     for _, m in ipairs(reward.money or {}) do
-        Player.Functions.AddMoney(m.type, m.amount, reason)
+        if not Player.Functions.AddMoney(m.type, m.amount, reason) then return rollback(locale('sv_failed')) end
+        undo[#undo + 1] = function() Player.Functions.RemoveMoney(m.type, m.amount, reason .. '-refund') end
     end
     return true
+end
+
+-- a broken optional resource must not stop the rest of a reply being saved
+local function award(fn)
+    local ok, err = pcall(fn)
+    if not ok then print('^1[rsg-npcdialog] skill / reputation reward failed: ' .. tostring(err) .. '^7') end
 end
 
 ---Skill XP and reputation. Run after a successful Transact.
 function Engine.Progression(src, reward, reason)
     if not reward then return end
     if reward.skillXP and started('rsg-skills') then
-        for _, s in ipairs(reward.skillXP) do exports['rsg-skills']:AddXP(src, s.skill, s.amount, reason) end
+        for _, s in ipairs(reward.skillXP) do
+            award(function() exports['rsg-skills']:AddXP(src, s.skill, s.amount, reason) end)
+        end
     end
     if (reward.honor or reward.standing) and started('rsg-reputation') then
-        if reward.honor then exports['rsg-reputation']:AddHonor(src, reward.honor, reason) end
+        if reward.honor then
+            award(function() exports['rsg-reputation']:AddHonor(src, reward.honor, reason) end)
+        end
         for _, s in ipairs(reward.standing or {}) do
-            exports['rsg-reputation']:AddStanding(src, s.region, s.amount, reason)
+            award(function() exports['rsg-reputation']:AddStanding(src, s.region, s.amount, reason) end)
         end
     end
 end

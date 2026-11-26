@@ -4,6 +4,7 @@ local RSGCore = exports['rsg-core']:GetCoreObject()
 NPCList = {}        -- id -> public npc data
 local spawned = {}  -- id -> { ped = entity }
 local blips = {}
+local markers = {}  -- id -> 'offer' | 'turnin' (decided by the server)
 
 function Notify(desc, ntype)
     RSGCore.Functions.Notify({ title = locale('notify_title'), description = desc, type = ntype or 'inform', duration = 5000 })
@@ -15,7 +16,7 @@ function Text(s)
     return s
 end
 
-function LoadModel(model)
+local function loadModel(model)
     local hash = joaat(model)
     if not IsModelValid(hash) then return nil end
     RequestModel(hash, false)
@@ -28,7 +29,7 @@ function LoadModel(model)
 end
 
 function CreateDialogPed(data)
-    local hash = LoadModel(data.model)
+    local hash = loadModel(data.model)
     if not hash then
         print(('[rsg-npcdialog] invalid or unloadable model "%s"'):format(tostring(data.model)))
         return nil
@@ -48,6 +49,25 @@ end
 
 function GetNPCPed(id)
     return spawned[id] and spawned[id].ped
+end
+
+local function markerText(id)
+    local m = markers[id]
+    return m and locale('marker_' .. m)
+end
+
+local function addTarget(id, ped, data)
+    local label = locale('target_talk', Text(data.name))
+    local marker = markerText(id)
+    if marker then label = ('%s (%s)'):format(label, marker) end
+    exports['rsg-target']:addLocalEntity(ped, {{
+        name = 'rsg-npcdialog:talk',
+        icon = markers[id] and 'fa-solid fa-circle-exclamation' or 'fa-solid fa-comments',
+        label = label,
+        distance = data.distance,
+        canInteract = function() return not IsDialogOpen() end,
+        onSelect = function() OpenDialog(id) end,
+    }})
 end
 
 local function despawn(id)
@@ -71,21 +91,14 @@ local function spawn(id, data)
         return
     end
     if not ped then
-        entry.failed = true -- do not retry every tick; cleared when the player walks away
+        -- the empty slot stays, so it is not retried every tick; cleared when the player walks away
         return
     end
     entry.ped = ped
     if data.scenario then
         TaskStartScenarioInPlace(ped, joaat(data.scenario), 0, true, false, false, false)
     end
-    exports['rsg-target']:addLocalEntity(ped, {{
-        name = 'rsg-npcdialog:talk',
-        icon = 'fa-solid fa-comments',
-        label = locale('target_talk', Text(data.name)),
-        distance = data.distance,
-        canInteract = function() return not IsDialogOpen() end,
-        onSelect = function() OpenDialog(id) end,
-    }})
+    addTarget(id, ped, data)
 end
 
 local function removeBlips()
@@ -94,6 +107,44 @@ local function removeBlips()
     end
     blips = {}
 end
+
+local function refreshNpcBlips()
+    removeBlips()
+    for id, n in pairs(NPCList) do
+        local marker = markers[id]
+        if n.blip or (marker and Config.Markers.ShowBlip) then
+            local b = BlipAddForCoords(1664425300, n.coords.x, n.coords.y, n.coords.z)
+            SetBlipSprite(b, joaat(n.blip and n.blip.sprite or 'blip_ambient_npc'), true)
+            SetBlipScale(b, 0.2)
+            local name = Text(n.name)
+            if marker then
+                BlipAddModifier(b, joaat(marker == 'turnin' and Config.Markers.TurnInColour or Config.Markers.OfferColour))
+                name = ('%s - %s'):format(name, markerText(id))
+            end
+            Citizen.InvokeNative(0x9CB1A1623062F402, b, name) -- SetBlipName
+            blips[#blips + 1] = b
+        end
+    end
+end
+
+RegisterNetEvent('rsg-npcdialog:client:markers', function(new)
+    local old = markers
+    markers = new or {}
+    local changed = false
+    for id, e in pairs(spawned) do
+        if old[id] ~= markers[id] and e.ped and DoesEntityExist(e.ped) and NPCList[id] then
+            exports['rsg-target']:removeLocalEntity(e.ped, 'rsg-npcdialog:talk')
+            addTarget(id, e.ped, NPCList[id])
+        end
+    end
+    for id, m in pairs(markers) do
+        if old[id] ~= m then changed = true end
+    end
+    for id in pairs(old) do
+        if not markers[id] then changed = true end
+    end
+    if changed then refreshNpcBlips() end
+end)
 
 local function same(a, b)
     if type(a) ~= 'table' or type(b) ~= 'table' then return a == b end
@@ -121,16 +172,7 @@ local function applyList(list)
     for _, id in ipairs(stale) do despawn(id) end
     NPCList = new
 
-    removeBlips()
-    for _, n in pairs(NPCList) do
-        if n.blip then
-            local b = BlipAddForCoords(1664425300, n.coords.x, n.coords.y, n.coords.z)
-            SetBlipSprite(b, joaat(n.blip.sprite), true)
-            SetBlipScale(b, 0.2)
-            Citizen.InvokeNative(0x9CB1A1623062F402, b, Text(n.name)) -- SetBlipName
-            blips[#blips + 1] = b
-        end
-    end
+    refreshNpcBlips()
 end
 
 RegisterNetEvent('rsg-npcdialog:client:sync', applyList)
@@ -167,6 +209,7 @@ RegisterNetEvent('RSGCore:Client:OnPlayerUnload', function()
     CloseEditor()
     CloseJournal()
     ClearQuests()
+    markers = {}
     applyList({})
 end)
 

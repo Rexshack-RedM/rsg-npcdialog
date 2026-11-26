@@ -6,11 +6,59 @@ local Actions = {} -- id -> { cb, owner } registered by export
 local Sessions = {} -- src -> { npc, node, id, cid, remote, anchor, last }
 local sessionSeq = 0
 local Busy = {} -- src -> true while a reply is being applied (survives close / reopen)
+local Opening = {} -- src -> true while a conversation is being opened by the client
+local lastOpen = {} -- src -> game timer
+local OPEN_COOLDOWN_MS = 750 -- stops open / close spam farming talk objectives and events
+local lastMarkers = {} -- src -> json of the markers last sent
 
 local function notify(src, desc, ntype)
     TriggerClientEvent('RSGCore:Client:Notify', src, {
         title = locale('notify_title'), description = desc, type = ntype or 'inform', duration = 5000,
     })
+end
+
+-------------------------------------------------
+-- schedules: where an NPC is right now
+-------------------------------------------------
+-- returns the slot number (0 = no schedule, false = closed) and the position and scenario
+local function currentSpot(def, hour)
+    local base = { coords = def.coords, scenario = def.scenario }
+    -- without a clock the NPC stays at its normal spot, rather than vanishing
+    if not def.schedule or not hour then return 0, base end
+    for i, slot in ipairs(def.schedule) do
+        if World.InHours(hour, slot.from, slot.to) then
+            return i, { coords = slot.coords or def.coords, scenario = slot.scenario or def.scenario }
+        end
+    end
+    return false, nil
+end
+
+local function sameSpot(a, b)
+    if not a or not b then return a == b end
+    local p, q = a.coords, b.coords
+    return a.scenario == b.scenario and p.x == q.x and p.y == q.y and p.z == q.z and p.w == q.w
+end
+
+local function place(entry, hour)
+    entry.slot, entry.spot = currentSpot(entry.def, hour)
+end
+
+---For GPS routes: the NPC's current spot, or where it first appears when it is closed.
+function NPCPosition(id)
+    local e = NPCs[id]
+    if not e or not e.def.enabled then return nil end
+    if e.spot then return e.spot.coords end
+    local first = e.def.schedule and e.def.schedule[1]
+    return first and first.coords or e.def.coords
+end
+
+---The NPC where a quest is handed in (the first by id when there are several).
+function TurnInNPC(questId)
+    local best
+    for id, e in pairs(NPCs) do
+        if e.def.enabled and e.turnIns[questId] and (not best or id < best) then best = id end
+    end
+    return best
 end
 
 -------------------------------------------------
@@ -20,10 +68,10 @@ local function publicList()
     local out = {}
     for id, e in pairs(NPCs) do
         local d = e.def
-        if d.enabled then
+        if d.enabled and e.spot then
             out[#out + 1] = {
-                id = id, name = d.name, model = d.model, coords = d.coords,
-                scenario = d.scenario, distance = d.distance, blip = d.blip,
+                id = id, name = d.name, model = d.model, coords = e.spot.coords,
+                scenario = e.spot.scenario, distance = d.distance, blip = d.blip,
             }
         end
     end
@@ -37,6 +85,7 @@ function SyncNPCs()
     SetTimeout(250, function() -- batches many registrations into one broadcast
         syncQueued = false
         TriggerClientEvent('rsg-npcdialog:client:sync', -1, publicList())
+        QueueAllMarkers() -- an NPC that just appeared or changed should not wait for the next refresh
     end)
 end
 
@@ -48,7 +97,15 @@ function AddNPC(def, source, owner)
         return false, ('id "%s" is already used by %s'):format(clean.id, existing.owner or existing.source)
     end
     CloseSessionsFor(clean.id)
-    NPCs[clean.id] = { def = clean, source = source, owner = owner }
+    local entry = { def = clean, source = source, owner = owner, turnIns = {}, hasQuests = false }
+    for _, node in pairs(clean.nodes) do
+        for _, c in ipairs(node.choices) do
+            if c.startQuest or c.turnInQuest then entry.hasQuests = true end
+            if c.turnInQuest then entry.turnIns[c.turnInQuest] = true end
+        end
+    end
+    place(entry, clean.schedule and World.Hour())
+    NPCs[clean.id] = entry
     SyncNPCs()
     return true, clean.id
 end
@@ -94,7 +151,10 @@ local function near(src, session, def)
     if session.remote then -- opened by another script: only require that the player stays put
         return #(pos - session.anchor) <= 5.0
     end
-    return #(pos - vector3(def.coords.x, def.coords.y, def.coords.z)) <= def.distance + Config.ServerLeeway
+    local entry = NPCs[session.npc]
+    local spot = entry and entry.spot
+    if not spot then return false end -- closed
+    return #(pos - vector3(spot.coords.x, spot.coords.y, spot.coords.z)) <= def.distance + Config.ServerLeeway
 end
 
 local function alive(Player)
@@ -123,7 +183,7 @@ local function nodeView(src, Player, progress, session)
         if not (c.once and progress.once[k]) then
             local ok, why = Engine.Meets(src, Player, progress, c.requires, def.id)
             if ok and c.cooldown and (progress.cd[k] or 0) > now then
-                ok, why = false, locale('req_cooldown', math.ceil((progress.cd[k] - now) / 60))
+                ok, why = false, World.WaitText(progress.cd[k] - now)
             end
             if ok and c.action and not ActionExists(c.action) then ok, why = false, locale('req_unavailable') end
             if ok then ok, why = questGate(src, Player, progress, c) end
@@ -133,6 +193,78 @@ local function nodeView(src, Player, progress, session)
         end
     end
     return { session = session.id, name = def.name, title = def.title, text = node.text, choices = choices }
+end
+
+-------------------------------------------------
+-- quest markers: which NPCs have a quest to give or take back
+-------------------------------------------------
+local function markerFor(src, Player, progress, def)
+    if not Engine.Meets(src, Player, progress, def.requires, def.id) then return nil end
+    local found
+    for nodeId, node in pairs(def.nodes) do
+        for _, c in ipairs(node.choices) do
+            if c.startQuest or c.turnInQuest then
+                local k = key(def.id, nodeId, c.id)
+                local usable = not (c.once and progress.once[k])
+                    and not (c.cooldown and (progress.cd[k] or 0) > os.time())
+                    and (not c.action or ActionExists(c.action))
+                    and Engine.Meets(src, Player, progress, c.requires, def.id)
+                    and questGate(src, Player, progress, c)
+                if usable then
+                    if c.turnInQuest then return 'turnin' end
+                    found = 'offer'
+                end
+            end
+        end
+    end
+    return found
+end
+
+local function sendMarkers(src, force)
+    local Player = RSGCore.Functions.GetPlayer(src)
+    local progress = Player and DB.Progress(Player.PlayerData.citizenid)
+    if not progress then return end
+    -- ids are copied first: loading or a custom condition may yield while the registry changes
+    local ids = {}
+    for id, e in pairs(NPCs) do
+        if e.hasQuests and e.def.enabled and e.spot then ids[#ids + 1] = id end
+    end
+    table.sort(ids)
+    local markers, signature = {}, {}
+    for _, id in ipairs(ids) do
+        local e = NPCs[id]
+        local state = e and markerFor(src, Player, progress, e.def)
+        if state then
+            markers[id] = state
+            signature[#signature + 1] = id .. '=' .. state
+        end
+    end
+    signature = table.concat(signature, ',')
+    if not force and lastMarkers[src] == signature then return end
+    lastMarkers[src] = signature
+    TriggerClientEvent('rsg-npcdialog:client:markers', src, markers)
+end
+
+local queued = {} -- src -> true (or 'force') while a marker refresh is waiting to run
+
+-- many changes in a short time become one refresh, which never holds up the caller
+function QueueMarkers(src, force)
+    if not Config.Markers.Enabled then return end
+    if queued[src] then
+        if force then queued[src] = 'force' end
+        return
+    end
+    queued[src] = force and 'force' or true
+    SetTimeout(250, function()
+        local forced = queued[src] == 'force'
+        queued[src] = nil
+        local ok, err = pcall(sendMarkers, src, forced)
+        if not ok then print('^1[rsg-npcdialog] quest markers: ' .. tostring(err) .. '^7') end
+    end)
+end
+
+function QueueAllMarkers()
+    for _, id in ipairs(GetPlayers()) do QueueMarkers(tonumber(id)) end
 end
 
 ---@return table|nil view, string|nil reason
@@ -179,9 +311,17 @@ end)
 
 RSGCore.Functions.CreateCallback('rsg-npcdialog:server:open', function(source, cb, npcId)
     if type(npcId) ~= 'string' then return cb(nil) end
-    if Busy[source] then return cb(nil) end
-    local view, why = startSession(source, npcId)
-    if why then notify(source, why, 'error') end
+    local src = source
+    local now = GetGameTimer()
+    if Busy[src] or Opening[src] or (lastOpen[src] and now - lastOpen[src] < OPEN_COOLDOWN_MS) then return cb(nil) end
+    Opening[src], lastOpen[src] = true, now
+    local ok, view, why = pcall(startSession, src, npcId)
+    Opening[src] = nil
+    if not ok then
+        print('^1[rsg-npcdialog] open error: ' .. tostring(view) .. '^7')
+        view, why = nil, locale('sv_failed')
+    end
+    if why then notify(src, why, 'error') end
     cb(view)
 end)
 
@@ -201,7 +341,7 @@ local function runAction(src, npcId, name)
     end
 end
 
--- reply handling. Returns { view = ... } | { close = true, ... } | { refresh view }
+-- reply handling. Returns { view = ... } or { close = true }, either with an optional action
 local function handleChoice(src, session, index)
     local Player = RSGCore.Functions.GetPlayer(src)
     local entry = NPCs[session.npc]
@@ -271,6 +411,7 @@ RSGCore.Functions.CreateCallback('rsg-npcdialog:server:choose', function(source,
     Busy[src] = nil
     if not ok then
         print('^1[rsg-npcdialog] choice error: ' .. tostring(result) .. '^7')
+        notify(src, locale('sv_failed'), 'error')
         result = { close = true }
     end
 
@@ -278,6 +419,7 @@ RSGCore.Functions.CreateCallback('rsg-npcdialog:server:choose', function(source,
     local action = result.action
     result.action = nil
     cb(result)
+    QueueMarkers(src)
     if action then
         -- give the client time to release NUI focus before another UI opens
         if result.close then Wait(150) end
@@ -370,13 +512,61 @@ AddEventHandler('onResourceStop', function(res)
 end)
 
 AddEventHandler('playerDropped', function()
-    Sessions[source], Busy[source] = nil, nil
+    Sessions[source], Busy[source], Opening[source], lastOpen[source] = nil, nil, nil, nil
+    lastMarkers[source] = nil
+end)
+
+-- free cached progress when a player leaves the server
+AddEventHandler('RSGCore:Server:PlayerDropped', function(Player)
+    if Player and Player.PlayerData then DB.Unload(Player.PlayerData.citizenid) end
 end)
 
 AddEventHandler('RSGCore:Server:OnPlayerUnload', function(src)
     local cid = citizen(src)
     Sessions[src] = nil
+    lastMarkers[src] = nil
+    Quests.Forget(src)
     if cid then DB.Unload(cid) end
+end)
+
+-- moves, opens and closes scheduled NPCs
+CreateThread(function()
+    while true do
+        Wait(Config.ScheduleCheckMs)
+        local hour, asked, changed = nil, false, false
+        for id, e in pairs(NPCs) do
+            if e.def.schedule then
+                if not asked then hour, asked = World.Hour(), true end
+                local slot, spot = currentSpot(e.def, hour)
+                if slot ~= e.slot then
+                    local moved = not sameSpot(e.spot, spot)
+                    e.slot, e.spot = slot, spot
+                    -- back to back slots with the same spot change nothing the player can see
+                    if moved then
+                        changed = true
+                        for src, s in pairs(Sessions) do
+                            if s.npc == id and not s.remote then
+                                notify(src, locale('npc_left'))
+                                endSession(src)
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        if changed then SyncNPCs() end
+    end
+end)
+
+-- time, weather, money and cooldowns change without any event, so markers are rechecked
+CreateThread(function()
+    while Config.Markers.Enabled do
+        Wait(Config.Markers.RefreshMs)
+        for _, id in ipairs(GetPlayers()) do
+            QueueMarkers(tonumber(id))
+            Wait(50) -- spread the work over several frames
+        end
+    end
 end)
 
 -- config NPCs load first so exports and the editor cannot take their ids

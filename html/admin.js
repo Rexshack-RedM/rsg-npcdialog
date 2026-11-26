@@ -140,12 +140,13 @@
     const MONEY = ['cash', 'bank', 'gold', 'bloodmoney'];
     const STATES = ['available', 'active', 'ready', 'completed', 'notcompleted'];
     const SOURCES = { job: 'job', anyjob: 'job', gang: 'gang', item: 'item', skill: 'skill', skillxp: 'skill',
-        standing: 'region', custom: 'custom', quest: 'quest' };
+        standing: 'region', custom: 'custom', quest: 'quest', weather: 'weather' };
     const RULES = {
         requires: { quest: ['quest_state', ['key', 'state']], anyjob: ['anyjob', ['key', 'amount']], job: ['job', ['key', 'amount']], gang: ['gang', ['key', 'amount']], onduty: ['onduty', []],
             item: ['item', ['key', 'amount']], money: ['money', ['money', 'amount']], flag: ['flag', ['key']],
             notflag: ['notflag', ['key']], skill: ['skill', ['key', 'amount']], honor: ['honor', ['min', 'max']],
-            standing: ['standing', ['key', 'min', 'max']], custom: ['custom', ['key', 'arg']] },
+            standing: ['standing', ['key', 'min', 'max']], custom: ['custom', ['key', 'arg']],
+            time: ['time', ['from', 'to']], weather: ['weather', ['key']] },
         cost: { item: ['item', ['key', 'amount']], money: ['money', ['money', 'amount']] },
         reward: { item: ['item', ['key', 'amount']], money: ['money', ['money', 'amount']], skillxp: ['skillxp', ['key', 'amount']],
             honor: ['honor', ['amount']], standing: ['standing', ['key', 'amount']] },
@@ -167,6 +168,8 @@
             if (o.honor) rows.push({ type: 'honor', min: o.honor.min, max: o.honor.max });
             arr(o.standing).forEach(s => rows.push({ type: 'standing', key: s.region, min: s.min, max: s.max }));
             arr(o.custom).forEach(c => rows.push({ type: 'custom', key: c.name, arg: c.arg }));
+            if (o.time) rows.push({ type: 'time', from: o.time.from, to: o.time.to });
+            arr(o.weather).forEach(w => rows.push({ type: 'weather', key: w }));
         }
         if (kind === 'reward') {
             arr(o.skillXP).forEach(s => rows.push({ type: 'skillxp', key: s.skill, amount: s.amount }));
@@ -193,6 +196,8 @@
             else if (r.type === 'notflag') push('notFlags', key);
             else if (r.type === 'skill') push('skills', { skill: key, level: amount });
             else if (r.type === 'skillxp') push('skillXP', { skill: key, amount });
+            else if (r.type === 'time') o.time = { from: num(r.from), to: num(r.to) };
+            else if (r.type === 'weather') push('weather', key);
             else if (r.type === 'custom') push('custom', { name: key, arg: word(r.arg) });
             else if (r.type === 'honor') o.honor = kind === 'requires' ? { min: num(r.min), max: num(r.max) } : amount;
             else if (r.type === 'standing') push('standing', kind === 'requires'
@@ -265,6 +270,7 @@
                 ['node', 'choice'].forEach(k => { if (o[k] === '') delete o[k]; });
             });
             if (d.description === '') delete d.description;
+            ['reset', 'pool'].forEach(k => { if (d[k] === '') delete d[k]; });
             return d;
         }
         d.starts = arr(d.starts);
@@ -279,6 +285,9 @@
             });
         });
         if (d.scenario === '') delete d.scenario;
+        d.schedule = arr(d.schedule);
+        d.schedule.forEach(s => { if (!s.scenario) delete s.scenario; });
+        if (!d.schedule.length) delete d.schedule;
         if (d.title === '') delete d.title;
         return d;
     }
@@ -312,14 +321,62 @@
             }),
             button(L.teleport, () => { const c = numericCoords(); if (c) post('editorTeleport', { coords: c }); }, 'muted', true),
         );
-        form.append(coords, tools, ruleEditor(draft, 'requires', L.npc_requires));
+        form.append(coords, tools);
+        scheduleEditor();
+        form.append(ruleEditor(draft, 'requires', L.npc_requires));
     }
 
-    function numericCoords() {
-        if (!draft.coords) return null;
+    // opening hours: each time slot may have its own spot and scenario
+    function scheduleEditor() {
+        draft.schedule = arr(draft.schedule);
+        const head = el('div', 'card-head');
+        const add = button('+ ' + L.add_slot, () => {
+            draft.schedule.push({ from: 8, to: 20 });
+            changed();
+            render();
+        }, 'muted');
+        add.disabled = readonly() || draft.schedule.length >= 8;
+        head.append(el('span', 'section', L.schedule), add);
+        form.append(head, el('div', 'note', L.schedule_note));
+
+        draft.schedule.forEach((s, i) => {
+            const card = el('div', 'card'), h = el('div', 'card-head'), g = el('div', 'grid');
+            h.append(el('span', 'num', i + 1), button('✕', () => { draft.schedule.splice(i, 1); changed(); render(); }, 'muted'));
+            g.append(
+                labelled(L.from, input(s.from, v => { s.from = v; }, { max: 2 })),
+                labelled(L.to, input(s.to, v => { s.to = v; }, { max: 2 })),
+                labelled(L.scenario, input(s.scenario, v => { s.scenario = v.trim(); }, { max: 50 }), true),
+                checkbox(L.own_position, !!s.coords, v => {
+                    if (v) s.coords = clone(draft.coords || { x: 0, y: 0, z: 0, w: 0 });
+                    else delete s.coords;
+                    render();
+                }),
+            );
+            card.append(h, g);
+            if (s.coords) {
+                const c = el('div', 'grid');
+                ['x', 'y', 'z', 'w'].forEach(k => c.append(labelled(k.toUpperCase(),
+                    input(s.coords[k], v => { s.coords[k] = v; }, { max: 12 }))));
+                const tools = el('div', 'inline');
+                tools.append(
+                    button(L.place, () => post('editorPlace', { model: draft.model, coords: numericCoords(s.coords), slot: i })),
+                    button(L.here, async () => {
+                        const p = await post('editorHere');
+                        if (p) { s.coords = p; changed(); render(); }
+                    }),
+                    button(L.teleport, () => { const p = numericCoords(s.coords); if (p) post('editorTeleport', { coords: p }); }, 'muted', true),
+                );
+                card.append(c, tools);
+            }
+            form.append(card);
+        });
+    }
+
+    function numericCoords(source = draft.coords) {
+        if (!source) return null;
         const c = {};
         for (const k of ['x', 'y', 'z', 'w']) {
-            c[k] = Number(draft.coords[k]);
+            c[k] = Number(source[k]);
             if (isNaN(c[k])) return null;
         }
         return c;
@@ -461,7 +518,7 @@
             labelled(L.id, input(o.id, v => { o.id = v.trim(); }, { max: 50 })),
             labelled(L.obj_label, input(o.label, v => { o.label = v; }, { max: 200 }), true),
         );
-        if (o.type !== 'visit') g.append(labelled(L.count, input(o.count, v => { o.count = v; }, { max: 5 })));
+        if (o.type !== 'visit' && o.type !== 'talk') g.append(labelled(L.count, input(o.count, v => { o.count = v; }, { max: 5 })));
         if (o.type === 'deliver') g.append(labelled(L.item, combo(o.item, lookup('item'), v => { o.item = v; }, L.type_search)));
         if (o.type === 'kill') {
             if (o._models === undefined) o._models = arr(o.models).join(', ');
@@ -506,7 +563,15 @@
             checkbox(L.ordered, !!draft.ordered, v => { draft.ordered = v; }),
             checkbox(L.auto_complete, !!draft.autoComplete, v => { draft.autoComplete = v; }),
             checkbox(L.quest_repeatable, !!draft.repeatable, v => { draft.repeatable = v; }),
-            labelled(L.cooldown, input(draft.cooldown, v => { draft.cooldown = v; }, { max: 9 })),
+            // daily and weekly quests use the reset time instead of a cooldown
+            draft.reset ? el('span') : labelled(L.cooldown, input(draft.cooldown, v => { draft.cooldown = v; }, { max: 9 })),
+            labelled(L.reset, dropdown([['', L.none], ['daily', L.reset_daily], ['weekly', L.reset_weekly]], draft.reset || '', v => {
+                draft.reset = v;
+                if (v) draft.repeatable = true;
+                changed();
+                render();
+            }, readonly())),
+            labelled(L.pool, input(draft.pool, v => { draft.pool = v.trim(); }, { max: 50 })),
         );
         draft.objectives = arr(draft.objectives);
         const head = el('div', 'card-head');
@@ -673,7 +738,11 @@
             root.classList.add('hidden');
         } else if (data.action === 'editorResume') {
             root.classList.remove('hidden');
-            if (data.coords && draft) { draft.coords = data.coords; dirty = true; }
+            if (data.coords && draft) {
+                const slot = typeof data.slot === 'number' ? arr(draft.schedule)[data.slot] : null;
+                if (slot) slot.coords = data.coords; else draft.coords = data.coords;
+                dirty = true;
+            }
             render();
         } else if (data.action === 'editorClose') {
             closeModal();

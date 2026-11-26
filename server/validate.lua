@@ -86,6 +86,24 @@ local function grades(v, what)
     return out
 end
 
+local WEATHERS = {}
+for _, w in ipairs(World.Weathers) do WEATHERS[w] = true end
+
+-- { from, to } in-game hours
+local function hours(v, what)
+    return {
+        from = int(v.from, what .. ' from hour', 0, 23),
+        to = int(v.to, what .. ' to hour', 0, 24) % 24,
+    }
+end
+
+local function position(c, what)
+    return {
+        x = num(c.x, what .. ' x', -20000, 20000), y = num(c.y, what .. ' y', -20000, 20000),
+        z = num(c.z, what .. ' z', -500, 3000), w = num(c.w or 0.0, what .. ' heading', -360, 360),
+    }
+end
+
 local function requirements(r)
     if r == nil then return nil end
     if type(r) ~= 'table' then fail('requires must be a table') end
@@ -105,7 +123,6 @@ local function requirements(r)
         skills = map(r.skills, 'skill requirement', function(e)
             return { skill = ident(e.skill, 'skill'), level = int(e.level, 'skill level', 1, 1000) }
         end),
-        honor = nil,
         standing = map(r.standing, 'standing requirement', function(e)
             return {
                 region = ident(e.region, 'region'),
@@ -113,10 +130,22 @@ local function requirements(r)
                 max = e.max ~= nil and num(e.max, 'standing max', -100000, 100000) or nil,
             }
         end),
+        weather = (function()
+            local out = {}
+            for _, w in ipairs(list(r.weather, 'weather')) do
+                if not WEATHERS[w] then fail('weather: unknown type') end
+                out[#out + 1] = w
+            end
+            return #out > 0 and out or nil
+        end)(),
         custom = map(r.custom, 'custom condition', function(e)
             return { name = ident(e.name, 'condition name'), arg = str(e.arg, 'condition arg', 100, true) }
         end),
     }
+    if r.time ~= nil then
+        if type(r.time) ~= 'table' then fail('time must be a table') end
+        out.time = hours(r.time, 'time')
+    end
     if type(r.honor) == 'table' and (r.honor.min ~= nil or r.honor.max ~= nil) then
         out.honor = {
             min = r.honor.min ~= nil and num(r.honor.min, 'honor min', -100000, 100000) or nil,
@@ -193,10 +222,7 @@ local function build(def)
         name = str(def.name, 'name', 100),
         title = str(def.title, 'title', 100, true),
         model = ident(def.model, 'model'),
-        coords = {
-            x = num(c.x, 'x', -20000, 20000), y = num(c.y, 'y', -20000, 20000),
-            z = num(c.z, 'z', -500, 3000), w = num(c.w or 0.0, 'heading', -360, 360),
-        },
+        coords = position(c, 'coords'),
         scenario = ident(def.scenario, 'scenario', true),
         distance = num(def.distance or Config.InteractDistance, 'distance', 1.0, 10.0),
         start = ident(def.start, 'start node'),
@@ -205,6 +231,18 @@ local function build(def)
     if type(def.blip) == 'table' and def.blip.enabled then
         out.blip = { enabled = true, sprite = ident(def.blip.sprite or 'blip_ambient_npc', 'blip sprite') }
     end
+
+    local schedule = list(def.schedule, 'schedule')
+    if #schedule > 8 then fail('schedule: at most 8 time slots') end
+    out.schedule = map(schedule, 'schedule', function(e)
+        local slot = hours(e, 'schedule')
+        if e.coords ~= nil then
+            if type(e.coords) ~= 'table' and type(e.coords) ~= 'vector4' then fail('schedule: bad coords') end
+            slot.coords = position(e.coords, 'schedule')
+        end
+        slot.scenario = ident(e.scenario, 'schedule scenario', true)
+        return slot
+    end)
 
     if type(def.nodes) ~= 'table' then fail('nodes are required') end
     out.nodes = {}
@@ -241,7 +279,8 @@ local function objective(o, seen)
     local where = 'objective ' .. out.id
     if seen[out.id] then fail(where .. ': duplicate id') end
     seen[out.id] = true
-    out.count = o.type == 'visit' and 1 or int(o.count or 1, where .. ' count', 1, 1000)
+    -- visit and talk happen once: a talk count could be farmed by repeating the same conversation
+    out.count = (o.type == 'visit' or o.type == 'talk') and 1 or int(o.count or 1, where .. ' count', 1, 1000)
 
     if o.type == 'deliver' then
         out.item = ident(o.item, where .. ' item')
@@ -278,7 +317,14 @@ local function buildQuest(def)
         requires = requirements(def.requires),
         reward = reward(def.reward),
     }
-    if out.repeatable then
+    if def.reset ~= nil and def.reset ~= '' then
+        if def.reset ~= 'daily' and def.reset ~= 'weekly' then fail('reset must be daily or weekly') end
+        if not out.repeatable then fail('daily and weekly quests must be repeatable') end
+        out.reset = def.reset
+    end
+    out.pool = ident(def.pool, 'pool', true)
+    if out.pool and not out.reset then fail('a quest in a pool needs a daily or weekly reset') end
+    if out.repeatable and not out.reset then
         local least = Config.Quests.MinRepeatCooldown
         out.cooldown = int(def.cooldown or 0, 'repeat cooldown (seconds)', least, 31536000)
     end

@@ -3,6 +3,7 @@ local RSGCore = exports['rsg-core']:GetCoreObject()
 
 local editorOpen = false
 local placing = false
+local placePed -- preview ped while placing
 
 function IsEditorOpen() return editorOpen or placing end
 
@@ -11,6 +12,10 @@ function CloseEditor()
     if placing then
         placing = false
         exports['rsg-gizmo']:Cancel()
+    end
+    if placePed then
+        if DoesEntityExist(placePed) then DeletePed(placePed) end
+        placePed = nil
     end
     editorOpen = false
     SendNUIMessage({ action = 'editorClose' })
@@ -29,16 +34,17 @@ local LANG_KEYS = {
     'obj_custom', 'count', 'radius', 'target_npc', 'target_line', 'target_reply', 'any', 'models', 'show_blip',
     'quest_rewards', 'start_quest', 'turnin_quest', 'anyjob', 'quest_state', 'st_available', 'st_active',
     'st_ready', 'st_completed', 'st_notcompleted', 'preview', 'preview_note', 'restart', 'pretend_fail',
-    'preview_flags', 'preview_log', 'preview_end', 'preview_gives', 'preview_takes', 'preview_action', 'close',
+    'preview_flags', 'preview_log', 'preview_end', 'preview_gives', 'preview_takes', 'preview_action',
     'type_search', 'preview_again',
     'key', 'arg', 'amount', 'min', 'max', 'job', 'gang', 'onduty', 'item', 'money', 'flag', 'notflag', 'skill', 'honor',
-    'standing', 'custom', 'skillxp', 'type', 'node_in_use', 'bad_node_id',
+    'standing', 'custom', 'skillxp', 'node_in_use', 'bad_node_id', 'time', 'weather', 'from', 'to', 'schedule',
+    'add_slot', 'schedule_note', 'own_position', 'reset', 'reset_daily', 'reset_weekly', 'pool',
 }
 
 RegisterNetEvent('rsg-npcdialog:client:openEditor', function()
     if editorOpen or placing or IsDialogOpen() or IsJournalOpen() then return end
     local data = RSGCore.Functions.AwaitCallback('rsg-npcdialog:server:editorData', 5000)
-    if not data then return end
+    if not data then return Notify(locale('sv_failed'), 'error') end
     local lang = {}
     for _, k in ipairs(LANG_KEYS) do lang[k] = locale('ed_' .. k) end
     editorOpen = true
@@ -76,7 +82,7 @@ RegisterNUICallback('editorTeleport', function(data, cb)
     local c = data.coords
     if not editorOpen or type(c) ~= 'table' then return end
     -- the editor is admin-only: confirm with the server before moving
-    if not RSGCore.Functions.AwaitCallback('rsg-npcdialog:server:editorData', 5000) then return end
+    if not RSGCore.Functions.AwaitCallback('rsg-npcdialog:server:canEdit', 5000) then return end
     CloseEditorKeepDraft()
     SetEntityCoords(PlayerPedId(), c.x + 0.0, c.y + 1.5, c.z - 0.5, false, false, false, false)
 end)
@@ -108,6 +114,7 @@ RegisterNUICallback('editorPlace', function(data, cb)
         local result
         local ped = CreateDialogPed({ model = model, coords = { x = coords.x + 0.0, y = coords.y + 0.0, z = coords.z + 0.0, w = coords.w + 0.0 } })
         if ped then
+            placePed = ped
             Wait(100)
             local ok, res = pcall(function()
                 return exports['rsg-gizmo']:Edit(ped, {
@@ -118,7 +125,8 @@ RegisterNUICallback('editorPlace', function(data, cb)
             if ok and res then
                 result = { x = round(res.coords.x), y = round(res.coords.y), z = round(res.coords.z), w = round(res.heading) }
             end
-            DeletePed(ped)
+            if DoesEntityExist(ped) then DeletePed(ped) end
+            placePed = nil
         else
             Notify(locale('adm_bad_model'), 'error')
         end
@@ -126,6 +134,6 @@ RegisterNUICallback('editorPlace', function(data, cb)
         placing = false
         editorOpen = true
         SetUIFocus(true)
-        SendNUIMessage({ action = 'editorResume', coords = result })
+        SendNUIMessage({ action = 'editorResume', coords = result, slot = data.slot })
     end)
 end)

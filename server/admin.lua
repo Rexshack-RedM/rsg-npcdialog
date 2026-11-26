@@ -10,6 +10,15 @@ local function log(src, text)
         ('%s (id %s) %s'):format(GetPlayerName(src) or '?', src, text))
 end
 
+-- fits the VARCHAR(50) column without cutting a multi-byte character in half
+local function editorName(src)
+    local name = GetPlayerName(src) or '?'
+    local length = utf8.len(name)
+    if not length then return (name:gsub('[\128-\255]', '')):sub(1, 50) end
+    if length > 50 then return name:sub(1, utf8.offset(name, 51) - 1) end
+    return name
+end
+
 -------------------------------------------------
 -- lists for the editor dropdowns (empty list = not available, so not checked)
 -------------------------------------------------
@@ -40,6 +49,11 @@ local function lookups()
         job = pairsList(type(jobs) == 'table' and jobs or {}, byLabel),
         gang = pairsList(RSGCore.Shared.Gangs, byLabel),
         skill = skills,
+        weather = (function()
+            local out = {}
+            for _, w in ipairs(World.Weathers) do out[#out + 1] = { w, w } end
+            return out
+        end)(),
         region = pairsList(optional('rsg-reputation', function() return exports['rsg-reputation']:GetRegions() end), byLabel),
     }
 end
@@ -89,7 +103,7 @@ local function checker()
 end
 
 ---@return string|nil err
-local function checkBlocks(known, where, req, cost, rew)
+local function checkBlocks(known, where, req, cost, rew, selfQuest)
     local function bad(kind, value) return where .. ': ' .. locale('adm_unknown', kind, value) end
     req, cost, rew = req or {}, cost or {}, rew or {}
     for _, group in ipairs({ req.items or {}, cost.items or {}, rew.items or {} }) do
@@ -113,7 +127,7 @@ local function checkBlocks(known, where, req, cost, rew)
         end
     end
     for _, q in ipairs(req.quests or {}) do
-        if not Quests.List[q.id] and q.id ~= where then return bad('quest', q.id) end
+        if not Quests.List[q.id] and q.id ~= selfQuest then return bad('quest', q.id) end
     end
 end
 
@@ -135,9 +149,9 @@ end
 
 local function checkQuest(def)
     local known = checker()
-    local err = checkBlocks(known, def.id, def.requires, nil, def.reward)
+    local err = checkBlocks(known, def.id, def.requires, nil, def.reward, def.id)
     for _, o in ipairs(def.objectives) do
-        if o.item and not known('item', o.item) then err = err or (o.id .. ': ' .. locale('adm_unknown_item', o.item)) end
+        if o.item and not known('item', o.item) then err = err or (o.id .. ': ' .. locale('adm_unknown', 'item', o.item)) end
         if o.type == 'talk' then
             local npc = NPCs[o.npc]
             local node = npc and o.node and npc.def.nodes[o.node]
@@ -173,6 +187,10 @@ RSGCore.Commands.Add(Config.AdminCommand, locale('cmd_help'), {}, false, functio
     TriggerClientEvent('rsg-npcdialog:client:openEditor', source)
 end, Config.AdminPermission)
 
+RSGCore.Functions.CreateCallback('rsg-npcdialog:server:canEdit', function(source, cb)
+    cb(allowed(source))
+end)
+
 RSGCore.Functions.CreateCallback('rsg-npcdialog:server:editorData', function(source, cb)
     if not allowed(source) then return cb(nil) end
     cb(editorData(true))
@@ -198,7 +216,7 @@ RSGCore.Functions.CreateCallback('rsg-npcdialog:server:save', function(source, c
     local problem = kind.check(clean)
     if problem then return cb({ ok = false, error = problem }) end
 
-    local saved, saveErr = pcall(kind.save, clean.id, clean, GetPlayerName(src))
+    local saved, saveErr = pcall(kind.save, clean.id, clean, editorName(src))
     if not saved then
         print('^1[rsg-npcdialog] save failed: ' .. tostring(saveErr) .. '^7')
         return cb({ ok = false, error = locale('sv_failed') })

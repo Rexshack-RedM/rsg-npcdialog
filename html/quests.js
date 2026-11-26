@@ -18,18 +18,21 @@
 
     function render() {
         const tabs = $('jTabs'), box = $('jList');
+        const scroll = box.scrollTop; // progress updates must not jump the list back to the top
         tabs.textContent = '';
         box.textContent = '';
         ['active', 'completed'].forEach(t => {
             const b = el('button', 'wood-btn ' + (t === tab ? 'sel' : 'muted'), L[t]);
-            b.addEventListener('click', () => { tab = t; confirming = null; render(); });
+            b.addEventListener('click', () => { tab = t; confirming = null; $('jList').scrollTop = 0; render(); });
             tabs.append(b);
         });
         const quests = list(data[tab]);
         if (!quests.length) return box.append(el('div', 'note', L.empty));
         quests.forEach(q => {
             const card = el('div', 'card');
-            card.append(el('div', 'quest-name', q.name));
+            const name = el('div', 'quest-name', q.name);
+            if (q.reset) name.append(el('span', 'badge', q.reset));
+            card.append(name);
             if (tab === 'completed') {
                 card.append(el('div', 'quest-desc', `${L.times}: ${q.times}`));
             } else {
@@ -45,12 +48,18 @@
                 } else {
                     const drop = el('button', 'wood-btn muted', L.abandon);
                     drop.addEventListener('click', () => { confirming = q.id; render(); });
-                    actions.append(drop);
+                    const pin = el('button', 'wood-btn ' + (q.pinned ? 'sel' : 'muted'), q.pinned ? L.unpin : L.pin);
+                    pin.addEventListener('click', () => post('journalPin', { id: q.id }));
+                    const route = el('button', 'wood-btn ' + (q.routed ? 'sel' : 'muted'), q.routed ? L.route_stop : L.route);
+                    route.disabled = !q.routed && !q.hasRoute;
+                    route.addEventListener('click', () => post('journalRoute', { id: q.id }));
+                    actions.append(pin, route, drop);
                 }
                 card.append(actions);
             }
             box.append(card);
         });
+        box.scrollTop = scroll;
     }
 
     function drawTracker(m) {

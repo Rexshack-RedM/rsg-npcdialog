@@ -20,7 +20,8 @@ function el(tag, cls, text) {
     return n;
 }
 
-const Dialog = (() => {
+// conversation
+(() => {
     const root = document.getElementById('dialog');
     const speech = document.getElementById('dText');
     const replies = document.getElementById('dChoices');
@@ -70,6 +71,7 @@ const Dialog = (() => {
         let i = 0;
         timer = setInterval(() => {
             speech.textContent += chars[i++] || '';
+            speech.scrollTop = speech.scrollHeight; // long lines stay readable while typing
             if (i >= chars.length) finishTyping();
         }, speed);
     }
@@ -82,7 +84,10 @@ const Dialog = (() => {
         if (!view) return;
         if (e.key === 'Escape' || e.key === 'Backspace') return post('dialogClose');
         if (e.key === ' ' && typing) return finishTyping();
-        if (/^[1-9]$/.test(e.key)) pick(Number(e.key) - 1);
+        if (/^[1-9]$/.test(e.key)) {
+            if (typing) return finishTyping(); // first press shows the replies, so nothing is picked blind
+            pick(Number(e.key) - 1);
+        }
     });
 
     window.addEventListener('message', ({ data }) => {

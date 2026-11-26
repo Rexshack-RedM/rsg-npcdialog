@@ -4,25 +4,17 @@ local RSGCore = exports['rsg-core']:GetCoreObject()
 local current        -- { npcId, session, cam, hidPlayer, health }
 local opening = false
 local uiFocus = false
+local blocking = false
 
 -------------------------------------------------
 -- NUI focus (push-to-talk keeps working)
 -------------------------------------------------
-function SetUIFocus(enable)
-    uiFocus = enable
-    if enable then
-        SetNuiFocus(true, true)
-        if Config.AllowPushToTalkWhileOpen then SetNuiFocusKeepInput(true) end
-    else
-        SetNuiFocusKeepInput(false)
-        SetNuiFocus(false, false)
-    end
-end
-
-CreateThread(function()
-    while true do
-        if uiFocus and Config.AllowPushToTalkWhileOpen then
-            Wait(0)
+-- runs only while a UI is open, and blocks controls from the very first frame
+local function blockControls()
+    if blocking then return end
+    blocking = true
+    CreateThread(function()
+        while uiFocus do
             DisableAllControlActions(0)
             DisableAllControlActions(1)
             DisableAllControlActions(2)
@@ -31,11 +23,25 @@ CreateThread(function()
                 EnableControlAction(1, c, true)
                 EnableControlAction(2, c, true)
             end
-        else
-            Wait(250)
+            Wait(0)
         end
+        blocking = false
+    end)
+end
+
+function SetUIFocus(enable)
+    uiFocus = enable
+    if enable then
+        SetNuiFocus(true, true)
+        if Config.AllowPushToTalkWhileOpen then
+            SetNuiFocusKeepInput(true)
+            blockControls()
+        end
+    else
+        SetNuiFocusKeepInput(false)
+        SetNuiFocus(false, false)
     end
-end)
+end
 
 function IsDialogOpen() return current ~= nil or opening end
 

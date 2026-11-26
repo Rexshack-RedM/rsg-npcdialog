@@ -6,7 +6,7 @@ lua54 'yes'
 name 'rsg-npcdialog'
 author 'RexShack'
 description 'NPC dialog system for the RSG Framework'
-version '3.0.0'
+version '3.1.1'
 
 shared_scripts {
     '@rsg-core/shared/locale.lua',
@@ -24,6 +24,7 @@ client_scripts {
 
 server_scripts {
     '@oxmysql/lib/MySQL.lua',
+    'server/world.lua',
     'server/validate.lua',
     'server/database.lua',
     'server/engine.lua',
@@ -45,7 +46,7 @@ files {
     'html/quests.js',
 }
 
--- rsg-skills and rsg-reputation are optional (only needed by dialogs that use them)
+-- rsg-skills, rsg-reputation and rsg-weather are optional (only needed by dialogs that use them)
 dependencies {
     'rsg-core',
     'rsg-inventory',

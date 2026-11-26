@@ -3,7 +3,6 @@ Config = {}
 ---------------------------------
 -- general
 ---------------------------------
-Config.Debug        = false
 Config.VersionCheck = false -- set true once the resource has an entry in rsg-versioncheckers
 
 -- Tables are created automatically on start. Set to false to import install.sql manually.
@@ -22,6 +21,19 @@ Config.SpawnDistance    = 60.0 -- NPCs only exist while a player is this close
 Config.InteractDistance = 2.5  -- default rsg-target distance (can be set per NPC)
 Config.ServerLeeway     = 2.0  -- extra distance allowed by the server check
 Config.ChoiceCooldownMs = 400  -- minimum time between replies from one player
+
+Config.ScheduleCheckMs  = 5000 -- how often NPC opening hours are checked (needs rsg-weather)
+
+---------------------------------
+-- quest markers on NPCs (blip colour and talk prompt)
+---------------------------------
+Config.Markers = {
+    Enabled      = true,
+    RefreshMs    = 10000, -- how often markers are rechecked (they also update after replies and quest changes)
+    ShowBlip     = true,  -- add a temporary blip for a marked NPC that has no blip of its own
+    OfferColour  = 'BLIP_MODIFIER_MP_COLOR_6', -- has a quest to give (yellow)
+    TurnInColour = 'BLIP_MODIFIER_MP_COLOR_8', -- has a quest to hand in (green)
+}
 
 ---------------------------------
 -- conversation presentation
@@ -51,6 +63,18 @@ Config.Quests = {
     TrackerCommand    = 'questhud', -- show / hide the on-screen tracker
     TrackerMax        = 3,     -- quests shown on the tracker
     TrackerPosition   = 'right', -- 'right' or 'left'
+    GpsColour         = 'COLOR_YELLOW', -- route set from the journal
+
+    -- real-world time at which daily and weekly quests reset
+    Reset = {
+        Hour      = 6, -- 0-23
+        WeekDay   = 1, -- weekly reset day: 1 = Monday ... 7 = Sunday
+        UtcOffset = 0, -- hours from UTC (not adjusted for summer time)
+    },
+    -- random pick: how many quests of each pool are offered per day / week (pools not listed offer 1)
+    Pools = {
+        -- bounties = 2,
+    },
 }
 
 ---------------------------------
